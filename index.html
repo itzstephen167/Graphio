@@ -42,6 +42,18 @@
   .del:hover { color: var(--ink); background: var(--bg); }
   .meta { grid-column: 2 / 4; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; min-height: 17px; padding-left: 8px; }
   .meta.err { color: var(--error); }
+  .meta button { border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; padding: 0 0 0 6px; text-decoration: underline; }
+  .row.is-slider .swatch { visibility: hidden; }
+  .slider { grid-column: 2 / 4; display: flex; gap: 6px; align-items: center; padding: 0 0 2px 8px; }
+  .slider[hidden] { display: none; }
+  .slider input[type=range] { flex: 1; min-width: 0; accent-color: var(--c); }
+  .slider input[type=number], .axes input {
+    width: 58px; border: 1px solid var(--line); border-radius: 5px; background: var(--paper); color: var(--ink);
+    font: 12px ui-monospace, "SF Mono", Menlo, Consolas, monospace; padding: 3px 5px;
+  }
+  .axes { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 12.5px; }
+  .axes input { width: 90px; font-family: inherit; }
+  select.btn { padding: 5px 8px; }
   footer { border-top: 1px solid var(--line); padding: 10px 12px 12px; display: grid; gap: 8px; }
   .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   button.btn { border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 6px; padding: 6px 10px; font: inherit; cursor: pointer; }
@@ -104,8 +116,21 @@
   <footer>
     <div class="bar">
       <button class="btn" id="add">+ Expression</button>
-      <label class="chk"><input type="checkbox" id="dbg"> Show sample points</label>
+      <select class="btn" id="examples" aria-label="Load an example">
+        <option value="">Examples…</option>
+        <option value="curves">Curves</option>
+        <option value="econ">Supply and demand</option>
+      </select>
+    </div>
+    <div class="bar">
       <label class="chk"><input type="checkbox" id="poi" checked> Zeros &amp; extrema</label>
+      <label class="chk"><input type="checkbox" id="isect" checked> Intersections</label>
+      <label class="chk"><input type="checkbox" id="dbg"> Sample points</label>
+    </div>
+    <div class="axes">
+      Axis names
+      <input type="text" id="xname" value="x" aria-label="Horizontal axis name">
+      <input type="text" id="yname" value="y" aria-label="Vertical axis name">
     </div>
     <div id="total"></div>
   </footer>
@@ -141,7 +166,10 @@ const FUNCS = {
 };
 const ARITY = { min: 2, max: 2, atan2: 2, mod: 2 };
 const CONSTS = { pi: Math.PI, tau: 2 * Math.PI, e: Math.E, ans: 0 };   // ans = last calculator result
+const PARAMS = {};                                                     // slider values, set by the page
+const VARS = new Set(['x', 'y', 't']);
 const NAMES = Object.keys(FUNCS).concat(Object.keys(CONSTS), ['x', 'y', 't']).sort((a, b) => b.length - a.length);
+const isY = s => /^(y|Y|P)$/.test(s.trim()), isX = s => /^(x|X|Q)$/.test(s.trim());
 
 function tokenize(src) {
   const out = []; let i = 0;
@@ -155,9 +183,11 @@ function tokenize(src) {
     }
     if (/[a-zA-Z]/.test(c)) {
       const rest = src.slice(i).toLowerCase();
+      // Economics shorthand: capital Q is the x axis (quantity), capital P the y axis (price).
+      if (c === 'Q' || (c === 'P' && !rest.startsWith('pi'))) { out.push({ k: 'name', v: c === 'Q' ? 'x' : 'y' }); i++; continue; }
       const name = NAMES.find(n => rest.startsWith(n));
-      if (!name) throw new Error('Unknown symbol "' + c + '"');
-      out.push({ k: 'name', v: name }); i += name.length; continue;
+      if (name) { out.push({ k: 'name', v: name }); i += name.length; continue; }
+      out.push({ k: 'name', v: c, param: true }); i++; continue;   // any other letter is a slider parameter
     }
     if ('+-*/^(),'.includes(c)) { out.push({ k: c }); i++; continue; }
     if (c === '−') { out.push({ k: '-' }); i++; continue; }
@@ -207,6 +237,7 @@ function compileExpr(src, used) {
     if (n.k === '(') { p++; const a = expr(); eat(')'); return a; }
     if (n.k === 'name') {
       p++; const v = n.v;
+      if (n.param) { used.add(v); return () => (v in PARAMS ? PARAMS[v] : NaN); }
       if (v === 'x') { used.add('x'); return (x) => x; }
       if (v === 'y') { used.add('y'); return (x, y) => y; }
       if (v === 't') { used.add('t'); return (x, y, t) => t; }
@@ -227,11 +258,103 @@ function compileExpr(src, used) {
   return f;
 }
 
-// Decides what kind of curve a line of input describes.
+// ---------------------------------------------------------------- comparisons
+const CMP = /(<=|>=|≤|≥|<|>)/;
+const isLess = o => o === '<' || o === '<=' || o === '≤', isStrict = o => o === '<' || o === '>';
+// "0 <= x <= 10" -> predicate (x, y, t) => boolean. Non-strict tests allow rounding error.
+function compileChain(text, used) {
+  const bits = text.split(CMP);
+  if (bits.length < 3) throw new Error('Restrictions need a comparison, e.g. {x > 0}');
+  const fs = [], ops = [];
+  for (let i = 0; i < bits.length; i++) {
+    if (i % 2) { ops.push(bits[i]); continue; }
+    if (!bits[i].trim()) throw new Error('Incomplete comparison "' + text.trim() + '"');
+    fs.push(compileExpr(bits[i], used));
+  }
+  return (x, y, t) => {
+    let a = fs[0](x, y, t);
+    for (let k = 0; k < ops.length; k++) {
+      const b = fs[k + 1](x, y, t), o = ops[k], eps = 1e-12 * (1 + Math.abs(a) + Math.abs(b));
+      const ok = o === '<' ? a < b : o === '>' ? a > b : isLess(o) ? a <= b + eps : a + eps >= b;
+      if (!ok) return false;
+      a = b;
+    }
+    return true;
+  };
+}
+
+// "y = 10 - x {0 <= x <= 10} {y > 1}" -> body and restriction texts.
+function splitBraces(s) {
+  const conds = []; let body = s;
+  while (body.endsWith('}')) {
+    const o = body.lastIndexOf('{'); if (o < 0) throw new Error('Unmatched "}"');
+    conds.unshift(body.slice(o + 1, -1)); body = body.slice(0, o).trim();
+  }
+  if (/[{}]/.test(body)) throw new Error('Put restrictions like {x > 0} at the end');
+  if (!body) throw new Error('Nothing to draw before the { }');
+  return { body, conds };
+}
+
+// "a < y <= b" (either bound optional) -> a band over x; the same with x alone -> a band over y.
+function region(body) {
+  const bits = body.split(CMP);
+  if (bits.length !== 3 && bits.length !== 5) throw new Error('Use one or two comparisons, e.g. y < 2x + 1 or 2 < y < 5');
+  const texts = bits.filter((_, i) => i % 2 === 0).map(b => b.trim()), ops = bits.filter((_, i) => i % 2 === 1);
+  if (texts.some(t => !t)) throw new Error('Incomplete inequality');
+  let vi = texts.findIndex(isY), axis = 'x', vname = 'y';
+  if (vi < 0) { vi = texts.findIndex(isX); axis = 'y'; vname = 'x'; }
+  if (vi < 0 || (texts.length === 3 && vi !== 1)) throw new Error('Inequalities need y (or x) alone, e.g. y < 10 - x or 2 < y < 5');
+  const used = new Set(), spec = { kind: 'region', axis, lo: null, hi: null, loS: false, hiS: false, used };
+  for (let i = 0; i < texts.length; i++) {
+    if (i === vi) continue;
+    const u = new Set(), f = compileExpr(texts[i], u);
+    if (u.has(vname)) throw new Error(vname + ' must appear only once in an inequality');
+    if (u.has('t')) throw new Error('t is only for parametric curves: (x(t), y(t))');
+    u.forEach(n => used.add(n));
+    const op = i < vi ? ops[i] : ops[vi], lower = i < vi ? isLess(op) : !isLess(op);
+    const g = axis === 'x' ? v => f(v, 0, 0) : v => f(0, v, 0);
+    const side = lower ? 'lo' : 'hi';
+    if (spec[side]) throw new Error('Both sides bound ' + vname + ' from the same direction');
+    spec[side] = g; spec[side + 'S'] = isStrict(op);
+  }
+  return spec;
+}
+
+// Decides what kind of graph a line of input describes.
 function analyze(src) {
   const s = src.trim();
   if (!s) return null;
-  if (/[<>]/.test(s)) throw new Error('Inequalities are not supported');
+  const { body, conds } = splitBraces(s);
+  const cu = new Set(), checks = conds.map(c => compileChain(c, cu));
+  const spec = shape(body);
+  if (spec.kind === 'slider') { if (conds.length) throw new Error('A slider cannot have restrictions'); return spec; }
+  if (cu.has('t') && spec.kind !== 'parametric') throw new Error('Only parametric curves can be restricted by t');
+  spec.params = [...new Set([...spec.used, ...cu])].filter(n => !VARS.has(n));
+  if (checks.length) restrict(spec, (x, y, t) => checks.every(c => c(x, y, t)));
+  return spec;
+}
+
+// Restrictions turn the function undefined (NaN) outside the allowed set, so the samplers'
+// existing domain-edge search finds the exact end points.
+function restrict(spec, ok) {
+  if (spec.kind === 'explicit') {
+    const f = spec.f;
+    spec.f = spec.axis === 'x' ? x => { const v = f(x); return ok(x, v, 0) ? v : NaN; } : y => { const v = f(y); return ok(v, y, 0) ? v : NaN; };
+  } else if (spec.kind === 'parametric') {
+    const fx = spec.fx, fy = spec.fy;
+    spec.fx = t => { const x = fx(t); return ok(x, fy(t), t) ? x : NaN; };
+    spec.fy = t => { const y = fy(t); return ok(fx(t), y, t) ? y : NaN; };
+  } else if (spec.kind === 'implicit') {
+    const F = spec.F; spec.F = (x, y) => (ok(x, y, 0) ? F(x, y) : NaN);
+  } else if (spec.kind === 'point') {
+    spec.ok = ok;
+  } else if (spec.kind === 'region') {
+    spec.ok = spec.axis === 'x' ? u => ok(u, NaN, 0) : u => ok(NaN, u, 0);
+  }
+}
+
+function shape(s) {
+  if (CMP.test(s)) return region(s);
   if (s[0] === '(' && s[s.length - 1] === ')') {
     let depth = 0, comma = -1, closesAtEnd = true;
     for (let i = 0; i < s.length; i++) {
@@ -242,8 +365,12 @@ function analyze(src) {
     if (closesAtEnd && comma > 0) {
       const used = new Set();
       const fx = compileExpr(s.slice(1, comma), used), fy = compileExpr(s.slice(comma + 1, -1), used);
-      if (used.has('x') || used.has('y')) throw new Error('Parametric curves use t only');
-      return { kind: 'parametric', fx: t => fx(0, 0, t), fy: t => fy(0, 0, t) };
+      if (used.has('t')) {
+        if (used.has('x') || used.has('y')) throw new Error('Parametric curves use t only');
+        return { kind: 'parametric', fx: t => fx(0, 0, t), fy: t => fy(0, 0, t), used };
+      }
+      if (used.has('x') || used.has('y')) throw new Error('A point needs numbers, e.g. (4, 6)');
+      return { kind: 'point', fx: () => fx(0, 0, 0), fy: () => fy(0, 0, 0), used };
     }
   }
   const parts = s.split('=');
@@ -251,17 +378,23 @@ function analyze(src) {
   if (parts.length === 1) {
     const used = new Set(), f = compileExpr(s, used);
     if (used.has('y') || used.has('t')) throw new Error('Write an equation, e.g. y = ' + s);
-    return { kind: 'explicit', axis: 'x', f: x => f(x, 0, 0) };
+    return { kind: 'explicit', axis: 'x', f: x => f(x, 0, 0), used };
+  }
+  const lhs = parts[0].trim(), rhs = parts[1].trim();
+  if (/^[a-zA-Z]$/.test(lhs) && !'xyteXYTEPQ'.includes(lhs)) {   // "a = 3" defines a slider
+    const ru = new Set(), R = compileExpr(rhs, ru);
+    if (ru.size) throw new Error('A slider needs a plain number, e.g. ' + lhs + ' = 1');
+    return { kind: 'slider', name: lhs, value: R(0, 0, 0), used: ru };
   }
   const lu = new Set(), ru = new Set();
   const L = compileExpr(parts[0], lu), R = compileExpr(parts[1], ru);
   if (lu.has('t') || ru.has('t')) throw new Error('t is only for parametric curves: (x(t), y(t))');
-  const lhs = parts[0].trim().toLowerCase(), rhs = parts[1].trim().toLowerCase();
-  if (lhs === 'y' && !ru.has('y')) return { kind: 'explicit', axis: 'x', f: x => R(x, 0, 0) };
-  if (rhs === 'y' && !lu.has('y')) return { kind: 'explicit', axis: 'x', f: x => L(x, 0, 0) };
-  if (lhs === 'x' && !ru.has('x')) return { kind: 'explicit', axis: 'y', f: y => R(0, y, 0) };
-  if (rhs === 'x' && !lu.has('x')) return { kind: 'explicit', axis: 'y', f: y => L(0, y, 0) };
-  return { kind: 'implicit', F: (x, y) => L(x, y, 0) - R(x, y, 0) };
+  const used = new Set([...lu, ...ru]);
+  if (isY(lhs) && !ru.has('y')) return { kind: 'explicit', axis: 'x', f: x => R(x, 0, 0), used };
+  if (isY(rhs) && !lu.has('y')) return { kind: 'explicit', axis: 'x', f: x => L(x, 0, 0), used };
+  if (isX(lhs) && !ru.has('x')) return { kind: 'explicit', axis: 'y', f: y => R(0, y, 0), used };
+  if (isX(rhs) && !lu.has('x')) return { kind: 'explicit', axis: 'y', f: y => L(0, y, 0), used };
+  return { kind: 'implicit', F: (x, y) => L(x, y, 0) - R(x, y, 0), used };
 }
 
 // ---------------------------------------------------------------- polyline builder
@@ -456,22 +589,115 @@ function sampleImplicit(F, v, wantCells) {
   return { lines: new Float64Array(lines), cells: new Float64Array(cells), resolved };
 }
 
+// ---------------------------------------------------------------- lo(u) < v < hi(u)
+// One sample per pixel along u gives the filled bands as [u, lo, hi, ...]; the ends of each band
+// are found by bisection. Each bound is stroked with the explicit sampler where the band exists.
+function sampleRegion(spec, umin, umax, wPx, vmin, vmax, toPx, hPx) {
+  const pad = (vmax - vmin) * 0.02, VLO = vmin - pad, VHI = vmax + pad;
+  const clampV = v => (v < VLO ? VLO : v > VHI ? VHI : v);
+  const val = u => {
+    if (spec.ok && !spec.ok(u)) return null;
+    const a = spec.lo ? spec.lo(u) : -Infinity, b = spec.hi ? spec.hi(u) : Infinity;
+    return a < b ? [a, b] : null;   // false for NaN too
+  };
+  const edge = (good, bad) => { for (let i = 0; i < 50; i++) { const m = (good + bad) / 2; if (m === good || m === bad) break; if (val(m)) good = m; else bad = m; } return good; };
+  const n = Math.max(2, Math.ceil(wPx)) + 1, bands = [];
+  let cur = null;
+  const push = (u, r) => cur.push(u, clampV(r[0]), clampV(r[1]));
+  const close = () => { if (cur && cur.length >= 6) bands.push(new Float64Array(cur)); cur = null; };
+  let u0 = umin, r0 = val(u0);
+  if (r0) { cur = []; push(u0, r0); }
+  for (let k = 1; k < n; k++) {
+    const u1 = umin + (umax - umin) * (k / (n - 1)), r1 = val(u1);
+    if (r0 && r1) push(u1, r1);
+    else if (r0) { const e = edge(u0, u1); if (e !== u0) push(e, val(e)); close(); }
+    else if (r1) { const e = edge(u1, u0); cur = []; if (e !== u1) push(e, val(e)); push(u1, r1); }
+    u0 = u1; r0 = r1;
+  }
+  close();
+  const solid = [], dashed = [];
+  for (const [g, strict] of [[spec.lo, spec.loS], [spec.hi, spec.hiS]]) {
+    if (!g) continue;
+    const r = sampleExplicit(u => (val(u) ? g(u) : NaN), umin, umax, wPx, toPx, hPx);
+    (strict ? dashed : solid).push(...r.polylines);
+  }
+  return { bands, polylines: solid, dashed };
+}
+
+// ---------------------------------------------------------------- intersections
+// Where two explicit curves cross on screen: a sign change in their difference, refined by
+// bisection, and kept only if the curves really meet there (a pole also flips the sign).
+function intersections(specs, view) {
+  const { xmin, xmax, ymin, ymax, width: W, height: H } = view;
+  const sx = W / (xmax - xmin), sy = H / (ymax - ymin), fin = Number.isFinite, out = [];
+  const scan = (h, a, b, n, at) => {
+    let u0 = a, h0 = h(u0), found = 0;
+    for (let k = 1; k <= n && found < 50; k++) {
+      const u1 = a + (b - a) * (k / n), h1 = h(u1);
+      if (fin(h0) && fin(h1) && h0 !== 0 && (h1 === 0 || (h0 < 0) !== (h1 < 0))) {
+        let lo = u0, hi = u1, flo = h0;
+        if (h1 === 0) lo = u1;
+        else for (let i = 0; i < 60; i++) { const m = (lo + hi) / 2; if (m === lo || m === hi) break; const fm = h(m); if (!fin(fm)) break; if ((fm < 0) === (flo < 0)) { lo = m; flo = fm; } else hi = m; }
+        const p = at(h1 === 0 ? u1 : (lo + hi) / 2); if (p) { out.push(p[0], p[1]); found++; }
+      }
+      u0 = u1; h0 = h1;
+    }
+  };
+  const nx = Math.ceil(W / 2), ny = Math.ceil(H / 2);
+  for (let i = 0; i < specs.length; i++) for (let j = i + 1; j < specs.length; j++) {
+    let a = specs[i], b = specs[j];
+    if (a.axis === 'y' && b.axis === 'x') [a, b] = [b, a];
+    const f = a.f, g = b.f;
+    if (a.axis === 'x' && b.axis === 'x') {
+      scan(x => f(x) - g(x), xmin, xmax, nx, x => { const p = f(x), q = g(x); return fin(p) && fin(q) && Math.abs(p - q) * sy < 1 ? [x, (p + q) / 2] : null; });
+    } else if (a.axis === 'x') {   // y = f(x) and x = g(y): solve x = g(f(x))
+      scan(x => x - g(f(x)), xmin, xmax, nx, x => { const y = f(x), q = g(y); return fin(y) && fin(q) && Math.abs(q - x) * sx < 1 ? [x, y] : null; });
+    } else {
+      scan(y => f(y) - g(y), ymin, ymax, ny, y => { const p = f(y), q = g(y); return fin(p) && fin(q) && Math.abs(p - q) * sx < 1 ? [(p + q) / 2, y] : null; });
+    }
+  }
+  const kept = [];   // drop repeats closer than a pixel
+  for (let i = 0; i < out.length; i += 2) {
+    let dup = false;
+    for (let k = 0; k < kept.length && !dup; k += 2) dup = Math.abs(kept[k] - out[i]) * sx < 1 && Math.abs(kept[k + 1] - out[i + 1]) * sy < 1;
+    if (!dup) kept.push(out[i], out[i + 1]);
+  }
+  return kept;
+}
+
 // ---------------------------------------------------------------- dispatch
 const cache = new Map();
-function plot(src, view, wantCells) {
+function specOf(src) {
   let spec = cache.get(src);
   if (spec === undefined) { try { spec = analyze(src); } catch (err) { spec = { kind: 'error', message: err.message }; } cache.set(src, spec); if (cache.size > 200) cache.clear(); }
+  return spec;
+}
+const missingOf = spec => (spec.params || []).filter(p => !(p in PARAMS));
+function plot(src, view, wantCells) {
+  const spec = specOf(src);
   if (!spec) return { kind: 'empty' };
   if (spec.kind === 'error') return { kind: 'error', message: spec.message };
+  if (spec.kind === 'slider') return { kind: 'slider', name: spec.name, value: spec.value };
+  const missing = missingOf(spec);
+  if (missing.length) return { kind: 'error', message: missing.join(', ') + (missing.length > 1 ? ' are' : ' is') + ' not defined yet', missing };
   let evals = 0; const t0 = performance.now(); let r;
   const { xmin, xmax, ymin, ymax, width: W, height: H } = view;
   const xpx = x => (x - xmin) / (xmax - xmin) * W, ypx = y => (ymax - y) / (ymax - ymin) * H;
-  if (spec.kind === 'explicit') {
+  const swap = arr => { for (let i = 0; i < arr.length; i += 2) { const q = arr[i]; arr[i] = arr[i + 1]; arr[i + 1] = q; } };
+  if (spec.kind === 'point') {
+    const x = spec.fx(), y = spec.fy(); evals = 2;
+    r = { point: Number.isFinite(x) && Number.isFinite(y) && (!spec.ok || spec.ok(x, y, 0)) ? [x, y] : null };
+  } else if (spec.kind === 'region') {
+    const count = g => g && (u => { evals++; return g(u); });
+    const s = Object.assign({}, spec, { lo: count(spec.lo), hi: count(spec.hi) });
+    if (spec.axis === 'x') r = sampleRegion(s, xmin, xmax, W, ymin, ymax, ypx, H);
+    else { r = sampleRegion(s, ymin, ymax, H, xmin, xmax, xpx, W); r.polylines.forEach(swap); r.dashed.forEach(swap); }
+    r.axis = spec.axis;
+  } else if (spec.kind === 'explicit') {
     const f = u => { evals++; return spec.f(u); };
     if (spec.axis === 'x') r = sampleExplicit(f, xmin, xmax, W, ypx, H);
     else {
       r = sampleExplicit(f, ymin, ymax, H, xpx, W);
-      const swap = arr => { for (let i = 0; i < arr.length; i += 2) { const q = arr[i]; arr[i] = arr[i + 1]; arr[i + 1] = q; } };
       r.polylines.forEach(swap); swap(r.zeros); swap(r.extrema);
     }
   } else if (spec.kind === 'parametric') {
@@ -483,12 +709,14 @@ function plot(src, view, wantCells) {
 }
 
 self.onmessage = e => {
-  const { seq, view, items, debug, ans } = e.data;
+  const { seq, view, items, debug, ans, params } = e.data;
   if (typeof ans === 'number' && !Object.is(ans, CONSTS.ans)) { CONSTS.ans = ans; cache.clear(); }
+  if (params) { for (const k in PARAMS) delete PARAMS[k]; Object.assign(PARAMS, params); }   // compiled closures read PARAMS live
   const results = items.map(it => Object.assign(plot(it.src, view, debug), { id: it.id }));
-  self.postMessage({ seq, view, results });
+  const curves = items.filter(it => it.visible).map(it => specOf(it.src)).filter(s => s && s.kind === 'explicit' && !missingOf(s).length);
+  self.postMessage({ seq, view, results, intersections: intersections(curves, view) });
 };
-self.__engine = { analyze, plot, compileExpr, CONSTS };
+self.__engine = { analyze, plot, compileExpr, intersections, CONSTS, PARAMS, VARS };
 </script>
 
 <script>
@@ -504,11 +732,16 @@ const worker = new Worker(URL.createObjectURL(new Blob([engineSrc], { type: 'app
 const ENG = (() => { const scope = {}; new Function('self', engineSrc)(scope); return scope.__engine; })();
 
 // ---------------------------------------------------------------- state
-let nextId = 1;
+let nextId = 1, nextColor = 0;
 const items = [];                       // { id, src, color, visible, result, els }
 const view = { cx: 0, cy: 0, ppu: 40 }; // centre in math units, pixels per unit
 let W = 0, H = 0, dpr = 1;
-let busy = false, dirty = false, seq = 0, needsPaint = false, hover = null;
+let busy = false, dirty = false, seq = 0, needsPaint = false, hover = null, crossings = [];
+let home = () => { view.cx = 0; view.cy = 0; view.ppu = 40; };
+
+// Slider values, shared by the worker (sent with each request) and the calculator on this thread.
+function params() { const p = {}; for (const it of items) if (it.slider) p[it.slider.name] = it.slider.value; return p; }
+function syncParams() { const P = ENG.PARAMS; for (const k in P) delete P[k]; Object.assign(P, params()); }
 
 const bounds = () => ({ xmin: view.cx - W / 2 / view.ppu, xmax: view.cx + W / 2 / view.ppu, ymin: view.cy - H / 2 / view.ppu, ymax: view.cy + H / 2 / view.ppu, width: W, height: H });
 const X = x => (x - view.cx) * view.ppu + W / 2;
@@ -521,10 +754,11 @@ function requestPlot() {
   if (!W || !H) return;
   if (busy) { dirty = true; return; }
   busy = true; dirty = false;
-  worker.postMessage({ seq: ++seq, view: bounds(), debug: $('dbg').checked, ans: ENG.CONSTS.ans, items: items.map(i => ({ id: i.id, src: i.src })) });
+  worker.postMessage({ seq: ++seq, view: bounds(), debug: $('dbg').checked, ans: ENG.CONSTS.ans, params: params(), items: items.map(i => ({ id: i.id, src: i.src, visible: i.visible })) });
 }
 worker.onmessage = e => {
   busy = false;
+  crossings = e.data.intersections || [];
   for (const r of e.data.results) { const it = items.find(i => i.id === r.id); if (it) { it.result = r; describe(it); } }
   summarize(); paint();
   if (dirty) requestPlot();
@@ -561,6 +795,27 @@ function drawGrid(b) {
   ctx.textBaseline = 'top'; ctx.textAlign = 'right';
   for (let x = Math.ceil(b.xmin / major) * major; x <= b.xmax; x += major) { if (Math.abs(x) < major / 2) continue; const t = fmt(x, major); label(t, X(x) + ctx.measureText(t).width / 2, ly); }
   for (let y = Math.ceil(b.ymin / major) * major; y <= b.ymax; y += major) { if (Math.abs(y) < major / 2) continue; label(fmt(y, major), lx, Y(y) - 6); }
+
+  // Axis names: at the right end of the horizontal axis and the top of the vertical one.
+  ctx.font = '600 13px ui-sans-serif, system-ui, sans-serif';
+  const name = (text, px, py, align) => {
+    const w = ctx.measureText(text).width, x0 = align === 'right' ? px - w : px;
+    ctx.fillStyle = paper; ctx.globalAlpha = 0.85; ctx.fillRect(x0 - 3, py - 2, w + 6, 18); ctx.globalAlpha = 1;
+    ctx.fillStyle = css('--ink'); ctx.textAlign = 'left'; ctx.fillText(text, x0, py);
+  };
+  const xn = $('xname').value.trim(), yn = $('yname').value.trim();
+  if (xn) name(xn, W - 10, Math.min(Math.max(ay - 22, 8), H - 40), 'right');
+  if (yn) name(yn, Math.min(Math.max(ax + 10, 8), W - 60 - ctx.measureText(yn).width), 10, 'left');
+}
+
+function strokePolys(list) {
+  ctx.beginPath();
+  for (const p of list) { ctx.moveTo(safe(X(p[0])), safe(Y(p[1]))); for (let i = 2; i < p.length; i += 2) ctx.lineTo(safe(X(p[i])), safe(Y(p[i + 1]))); }
+  ctx.stroke();
+}
+function dot(x, y, r, fill) {
+  const px = X(x), py = Y(y); if (px < -r || px > W + r || py < -r || py > H + r) return;
+  ctx.beginPath(); ctx.arc(px, py, r, 0, 6.2832); ctx.fillStyle = fill; ctx.fill(); ctx.lineWidth = 1.5; ctx.strokeStyle = css('--paper'); ctx.stroke();
 }
 
 function draw() {
@@ -570,13 +825,26 @@ function draw() {
   const b = bounds(); drawGrid(b);
   const debug = $('dbg').checked, showPoi = $('poi').checked;
 
+  // Shaded inequalities go under every curve.
+  for (const it of items) {
+    const r = it.result; if (!it.visible || !r || !r.bands) continue;
+    ctx.fillStyle = it.color; ctx.globalAlpha = 0.18;
+    for (const band of r.bands) {
+      const at = r.axis === 'x' ? (u, v) => [X(u), Y(v)] : (u, v) => [X(v), Y(u)];
+      ctx.beginPath();
+      for (let i = 0; i < band.length; i += 3) ctx.lineTo(...at(band[i], band[i + 2]));
+      for (let i = band.length - 3; i >= 0; i -= 3) ctx.lineTo(...at(band[i], band[i + 1]));
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
   for (const it of items) {
     const r = it.result; if (!it.visible || !r) continue;
     ctx.strokeStyle = it.color; ctx.fillStyle = it.color; ctx.lineWidth = 2.5; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    if (r.dashed && r.dashed.length) { ctx.setLineDash([8, 6]); strokePolys(r.dashed); ctx.setLineDash([]); }
     if (r.polylines) {
-      ctx.beginPath();
-      for (const p of r.polylines) { ctx.moveTo(safe(X(p[0])), safe(Y(p[1]))); for (let i = 2; i < p.length; i += 2) ctx.lineTo(safe(X(p[i])), safe(Y(p[i + 1]))); }
-      ctx.stroke();
+      strokePolys(r.polylines);
       if (debug) for (const p of r.polylines) for (let i = 0; i < p.length; i += 2) { const px = X(p[i]), py = Y(p[i + 1]); if (px > -4 && px < W + 4 && py > -4 && py < H + 4) { ctx.fillStyle = css('--paper'); ctx.fillRect(px - 2.5, py - 2.5, 5, 5); ctx.lineWidth = 1; ctx.strokeRect(px - 2.5, py - 2.5, 5, 5); } }
     }
     if (r.lines) {
@@ -586,14 +854,14 @@ function draw() {
       ctx.stroke();
     }
   }
-  if (showPoi) {
-    for (const it of items) {
-      const r = it.result; if (!it.visible || !r || !r.zeros) continue;
-      for (const arr of [r.zeros, r.extrema]) for (let i = 0; i < arr.length; i += 2) {
-        const px = X(arr[i]), py = Y(arr[i + 1]); if (px < 0 || px > W || py < 0 || py > H) continue;
-        ctx.beginPath(); ctx.arc(px, py, 3.5, 0, 6.2832); ctx.fillStyle = css('--muted'); ctx.fill(); ctx.lineWidth = 1.5; ctx.strokeStyle = css('--paper'); ctx.stroke();
-      }
-    }
+  const grey = css('--muted');
+  if (showPoi) for (const it of items) {
+    const r = it.result; if (!it.visible || !r || !r.zeros) continue;
+    for (const arr of [r.zeros, r.extrema]) for (let i = 0; i < arr.length; i += 2) dot(arr[i], arr[i + 1], 3.5, grey);
+  }
+  if ($('isect').checked) for (let i = 0; i < crossings.length; i += 2) dot(crossings[i], crossings[i + 1], 4, css('--ink'));
+  for (const it of items) { const r = it.result; if (it.visible && r && r.point) dot(r.point[0], r.point[1], 5.5, it.color); }
+  {
     if (hover) {
       const t = '(' + (+hover.x.toPrecision(5)) + ', ' + (+hover.y.toPrecision(5)) + ')', px = X(hover.x), py = Y(hover.y);
       ctx.font = '12px ui-sans-serif, system-ui, sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
@@ -607,28 +875,69 @@ function draw() {
 // ---------------------------------------------------------------- expression list
 function describe(it) {
   const r = it.result, m = it.els.meta; m.classList.remove('err');
-  if (!r || r.kind === 'empty') { m.textContent = ''; return; }
-  if (r.kind === 'error') { m.classList.add('err'); m.textContent = r.message; return; }
+  if (!r || r.kind === 'empty' || r.kind === 'slider') { m.textContent = ''; return; }
+  if (r.kind === 'error') {
+    m.classList.add('err'); m.textContent = r.message;
+    for (const name of r.missing || []) {
+      const b = document.createElement('button'); b.textContent = 'Add slider ' + name;
+      b.onclick = () => { addItem(name + ' = 1'); syncParams(); requestPlot(); };
+      m.append(b);
+    }
+    return;
+  }
   const ms = r.ms < 10 ? r.ms.toFixed(1) : Math.round(r.ms);
-  if (r.kind === 'implicit') m.textContent = 'implicit · ' + (r.lines.length / 4).toLocaleString() + ' segments · ' + r.evals.toLocaleString() + ' evals · ' + ms + ' ms' + (r.resolved ? '' : ' · unresolved');
+  if (r.kind === 'point') m.textContent = r.point ? 'point · (' + (+r.point[0].toPrecision(6)) + ', ' + (+r.point[1].toPrecision(6)) + ')' : 'point · undefined or outside its restriction';
+  else if (r.kind === 'region') m.textContent = 'inequality · ' + r.bands.length + (r.bands.length === 1 ? ' shaded band · ' : ' shaded bands · ') + r.evals.toLocaleString() + ' evals · ' + ms + ' ms';
+  else if (r.kind === 'implicit') m.textContent = 'implicit · ' + (r.lines.length / 4).toLocaleString() + ' segments · ' + r.evals.toLocaleString() + ' evals · ' + ms + ' ms' + (r.resolved ? '' : ' · unresolved');
   else { const pts = r.polylines.reduce((s, p) => s + p.length / 2, 0); m.textContent = r.kind + ' · ' + r.polylines.length + (r.polylines.length === 1 ? ' polyline · ' : ' polylines · ') + pts.toLocaleString() + ' pts · ' + r.evals.toLocaleString() + ' evals · ' + ms + ' ms'; }
 }
 function summarize() {
   let ms = 0, ev = 0; for (const it of items) if (it.result && it.result.ms) { ms += it.result.ms; ev += it.result.evals; }
   $('total').textContent = 'Last pass: ' + ev.toLocaleString() + ' function evaluations in ' + ms.toFixed(1) + ' ms (worker)';
 }
-function addItem(src) {
-  const it = { id: nextId++, src, color: COLORS[(nextId - 2) % COLORS.length], visible: true, result: null, els: {} };
+// A row whose text is "a = 3" gets a slider; dragging it rewrites the text.
+const niceMax = v => Math.max(10, niceStep(Math.abs(v) * 2), Math.abs(v));
+function sliderText(name, v, step) { const d = Math.max(0, Math.ceil(-Math.log10(step) - 1e-9)); return name + ' = ' + (+v.toFixed(Math.min(d, 10))); }
+function refreshRow(it) {
+  let spec = null; try { spec = ENG.analyze(it.src); } catch { /* the worker reports the error */ }
+  const s = it.els.slider;
+  if (spec && spec.kind === 'slider' && Number.isFinite(spec.value)) {
+    if (!it.slider || it.slider.name !== spec.name) { const m = niceMax(spec.value); it.range = [spec.value >= 0 ? 0 : -m, m]; }
+    it.range = [Math.min(it.range[0], spec.value), Math.max(it.range[1], spec.value)];
+    it.slider = { name: spec.name, value: spec.value };
+    s.lo.value = it.range[0]; s.hi.value = it.range[1];
+    s.rng.min = it.range[0]; s.rng.max = it.range[1]; s.rng.step = (it.range[1] - it.range[0]) / 200; s.rng.value = spec.value;
+    s.box.hidden = false;
+  } else { it.slider = null; s.box.hidden = true; }
+  it.els.row.classList.toggle('is-slider', !!it.slider);
+  syncParams();
+}
+function addItem(src, color) {
+  const it = { id: nextId++, src, color: color || COLORS[nextColor++ % COLORS.length], visible: true, result: null, els: {}, slider: null, range: [0, 10] };
   const row = document.createElement('div'); row.className = 'row'; row.style.setProperty('--c', it.color);
   const sw = document.createElement('button'); sw.className = 'swatch'; sw.setAttribute('aria-pressed', 'true'); sw.title = 'Show or hide';
   const inp = document.createElement('input'); inp.type = 'text'; inp.value = src; inp.spellcheck = false; inp.autocapitalize = 'off'; inp.setAttribute('aria-label', 'Expression');
   const del = document.createElement('button'); del.className = 'del'; del.textContent = '×'; del.title = 'Remove';
   const meta = document.createElement('div'); meta.className = 'meta';
-  row.append(sw, inp, del, meta); $('rows').append(row); it.els = { row, meta };
-  sw.onclick = () => { it.visible = !it.visible; sw.setAttribute('aria-pressed', String(it.visible)); paint(); };
-  inp.oninput = () => { it.src = inp.value; requestPlot(); };
-  del.onclick = () => { items.splice(items.indexOf(it), 1); row.remove(); summarize(); paint(); };
-  items.push(it); return inp;
+  const box = document.createElement('div'); box.className = 'slider'; box.hidden = true;
+  const num = label => { const n = document.createElement('input'); n.type = 'number'; n.setAttribute('aria-label', label); return n; };
+  const lo = num('Slider minimum'), hi = num('Slider maximum'), rng = document.createElement('input'); rng.type = 'range'; rng.setAttribute('aria-label', 'Slider value');
+  box.append(lo, rng, hi);
+  row.append(sw, inp, del, box, meta); $('rows').append(row); it.els = { row, meta, slider: { box, lo, hi, rng } };
+  sw.onclick = () => { it.visible = !it.visible; sw.setAttribute('aria-pressed', String(it.visible)); paint(); requestPlot(); };
+  inp.oninput = () => { it.src = inp.value; refreshRow(it); requestPlot(); };
+  rng.oninput = () => {
+    it.src = inp.value = sliderText(it.slider.name, +rng.value, (it.range[1] - it.range[0]) / 200);
+    refreshRow(it); requestPlot();
+  };
+  const setRange = () => {
+    const a = parseFloat(lo.value), b = parseFloat(hi.value);
+    if (Number.isFinite(a) && Number.isFinite(b) && a < b) { it.range = [a, b]; const v = Math.min(b, Math.max(a, it.slider.value)); it.src = inp.value = sliderText(it.slider.name, v, (b - a) / 200); refreshRow(it); requestPlot(); }
+    else { lo.value = it.range[0]; hi.value = it.range[1]; }
+  };
+  lo.onchange = setRange; hi.onchange = setRange;
+  del.onclick = () => { items.splice(items.indexOf(it), 1); row.remove(); syncParams(); summarize(); paint(); requestPlot(); };
+  items.push(it); refreshRow(it); return inp;
 }
 
 // ---------------------------------------------------------------- view control
@@ -644,18 +953,48 @@ cv.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY };
 cv.addEventListener('pointermove', e => {
   if (drag) { view.cx -= (e.clientX - drag.x) / view.ppu; view.cy += (e.clientY - drag.y) / view.ppu; drag = { x: e.clientX, y: e.clientY }; paint(); requestPlot(); return; }
   const r = cv.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top; let best = null, bd = 100;
-  if ($('poi').checked) for (const it of items) { const q = it.result; if (!it.visible || !q || !q.zeros) continue;
-    for (const arr of [q.zeros, q.extrema]) for (let i = 0; i < arr.length; i += 2) { const d = (X(arr[i]) - px) ** 2 + (Y(arr[i + 1]) - py) ** 2; if (d < bd) { bd = d; best = { x: arr[i], y: arr[i + 1] }; } } }
+  const near = arr => { for (let i = 0; i < arr.length; i += 2) { const d = (X(arr[i]) - px) ** 2 + (Y(arr[i + 1]) - py) ** 2; if (d < bd) { bd = d; best = { x: arr[i], y: arr[i + 1] }; } } };
+  for (const it of items) { const q = it.result; if (!it.visible || !q) continue;
+    if (q.point) near(q.point);
+    if ($('poi').checked && q.zeros) { near(q.zeros); near(q.extrema); } }
+  if ($('isect').checked) near(crossings);
   if ((best && !hover) || (!best && hover) || (best && hover && (best.x !== hover.x || best.y !== hover.y))) { hover = best; paint(); }
 });
 const endDrag = () => { drag = null; cv.classList.remove('drag'); };
 cv.addEventListener('pointerup', endDrag); cv.addEventListener('pointercancel', endDrag);
 $('zin').onclick = () => zoomAt(W / 2, H / 2, 1.5);
 $('zout').onclick = () => zoomAt(W / 2, H / 2, 1 / 1.5);
-$('home').onclick = () => { view.cx = 0; view.cy = 0; view.ppu = 40; paint(); requestPlot(); };
+$('home').onclick = () => { home(); paint(); requestPlot(); };
 $('add').onclick = () => { addItem('').focus(); };
 $('dbg').onchange = () => { requestPlot(); paint(); };
-$('poi').onchange = () => { hover = null; paint(); };
+$('poi').onchange = $('isect').onchange = () => { hover = null; paint(); };
+$('xname').oninput = $('yname').oninput = paint;
+
+// ---------------------------------------------------------------- examples
+const EXAMPLES = {
+  curves: { axes: ['x', 'y'], home: () => { view.cx = 0; view.cy = 0; view.ppu = 40; },
+    rows: [['y = sin(x^2)'], ['y = tan(x)'], ['x^2 + y^2 = 9'], ['(4cos(3t), 4sin(2t))'], ['x^3 + y^3 = 6xy']] },
+  // Demand P = a - Q, supply P = 2 + Q/2. They meet at Q* = (a - 2)/1.5, P* = 2 + (a - 2)/3.
+  econ: { axes: ['Quantity (Q)', 'Price (P)'],
+    home: () => { view.ppu = Math.max(8, Math.min(W / 15, H / 12)); view.cx = -1.2 + W / 2 / view.ppu; view.cy = -1.2 + H / 2 / view.ppu; },
+    rows: [
+      ['a = 10'],
+      ['P = a - Q {0 <= Q <= a}', '#2563eb'],
+      ['P = 2 + 0.5Q {Q >= 0}', '#dc2626'],
+      ['2 + (a - 2)/3 <= P <= a - Q {0 <= Q <= (a - 2)/1.5}', '#2563eb'],
+      ['2 + 0.5Q <= P <= 2 + (a - 2)/3 {0 <= Q <= (a - 2)/1.5}', '#dc2626'],
+      ['((a - 2)/1.5, 2 + (a - 2)/3)', '#9333ea'],
+    ] },
+};
+function loadExample(name) {
+  const ex = EXAMPLES[name]; if (!ex) return;
+  for (const it of items) it.els.row.remove();
+  items.length = 0; hover = null; crossings = []; nextColor = 0;
+  $('xname').value = ex.axes[0]; $('yname').value = ex.axes[1];
+  for (const [src, color] of ex.rows) addItem(src, color);
+  home = ex.home; home(); syncParams(); paint(); requestPlot();
+}
+$('examples').onchange = e => { loadExample(e.target.value); e.target.value = ''; };
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', paint);
 
 new ResizeObserver(() => {
@@ -681,7 +1020,8 @@ function fmtNum(v) {
 // Returns { value }, { vars } when the text needs x, y or t, or throws on a syntax error.
 function calcEval(src) {
   const used = new Set(), f = ENG.compileExpr(src, used);
-  return used.size ? { vars: [...used] } : { value: f(0, 0, 0) };
+  const vars = [...used].filter(n => ENG.VARS.has(n) || !(n in ENG.PARAMS));   // slider values count as numbers
+  return vars.length ? { vars } : { value: f(0, 0, 0) };
 }
 function preview() {
   calcOut.className = ''; calcOut.textContent = '';
@@ -733,7 +1073,7 @@ for (const [label, act, cls] of KEYS) {
   $('keys').append(b);
 }
 
-['y = sin(x^2)', 'y = tan(x)', 'x^2 + y^2 = 9', '(4cos(3t), 4sin(2t))', 'x^3 + y^3 = 6xy'].forEach(addItem);
+for (const [src] of EXAMPLES.curves.rows) addItem(src);
 </script>
 </body>
 </html>
