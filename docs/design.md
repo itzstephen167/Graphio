@@ -33,6 +33,47 @@ document.getElementById('__figma_capture_toolbar_host__').style.display = 'none'
 
 This only happens during capture. The app's own phone layout is fine.
 
+## Variables (6 Dec 2026)
+
+The CSS values in `index.html` are Figma variables in two collections, 51 in
+all. Each has a scope, so it only appears in the property pickers where it
+applies.
+
+**Color** (28):
+
+- `light/…` and `dark/…` hold the 11 theme colours from `:root` and its
+  `prefers-color-scheme: dark` block, grouped as `surface/` (bg, panel,
+  paper), `text/` (ink, muted), `border/line`, `chart/` (grid-minor,
+  grid-major, axis), `accent` and `error`. Each one's code syntax is its CSS
+  variable, such as `var(--bg)`.
+- `curve/1` to `curve/6` are the `COLORS` array used for expression rows. They
+  are the same in both themes and have no CSS variable yet.
+
+**Size** (23):
+
+| Group | Values |
+|---|---|
+| `font/family/` | `sans` = SF Pro, `mono` = Roboto Mono |
+| `font/size/` | 12, 12_5 (12.5), 13, 14, 15, 16, 17, 18 |
+| `font/weight/` | regular 400, semibold 600, bold 700 |
+| `space/` | 2, 4, 6, 8, 10, 12, 16 |
+| `radius/` | sm 5, md 6, full 9999 |
+
+Things to know:
+
+- **Themes are two groups, not two modes.** The Starter plan allows one mode
+  per collection, so a frame can't be switched from light to dark by changing
+  its mode. Light frames use `light/…` variables and dark frames use
+  `dark/…`. On a paid plan these can become one set of variables with Light
+  and Dark modes.
+- **Roboto Mono stands in for SF Mono.** The CSS asks for `ui-monospace`,
+  which is SF Mono on a Mac, but Figma can't use SF Mono or Menlo. SF Pro
+  matches the sans stack (`system-ui`) on a Mac.
+- **Line heights are not variables.** The CSS uses ratios (1.3 and 1.4),
+  while Figma variables for line height are in pixels. Line heights will be
+  set in text styles instead.
+- **Variable names can't contain a dot**, so 12.5 px is `font/size/12_5`.
+
 ## Findings for the redesign
 
 - **Long expressions are mostly hidden.** Expression rows are single-line
