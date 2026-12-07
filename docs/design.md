@@ -53,7 +53,7 @@ applies.
 
 | Group | Values |
 |---|---|
-| `font/family/` | `sans` = SF Pro, `mono` = Roboto Mono |
+| `font/family/` | `sans` = Inter, `mono` = Roboto Mono |
 | `font/size/` | 12, 12_5 (12.5), 13, 14, 15, 16, 17, 18 |
 | `font/weight/` | regular 400, semibold 600, bold 700 |
 | `space/` | 2, 4, 6, 8, 10, 12, 16 |
@@ -66,20 +66,59 @@ Things to know:
   its mode. Light frames use `light/…` variables and dark frames use
   `dark/…`. On a paid plan these can become one set of variables with Light
   and Dark modes.
-- **Roboto Mono stands in for SF Mono.** The CSS asks for `ui-monospace`,
-  which is SF Mono on a Mac, but Figma can't use SF Mono or Menlo. SF Pro
-  matches the sans stack (`system-ui`) on a Mac.
+- **Inter and Roboto Mono stand in for the system fonts.** The CSS asks for
+  `system-ui` and `ui-monospace`, which are SF Pro and SF Mono on a Mac.
+  Figma can't use SF Mono or Menlo at all. SF Pro is listed, but text set in
+  it is drawn at zero width when scripts build or screenshot the file, so
+  everything uses Inter instead.
 - **Line heights are not variables.** The CSS uses ratios (1.3 and 1.4),
   while Figma variables for line height are in pixels. Line heights will be
   set in text styles instead.
 - **Variable names can't contain a dot**, so 12.5 px is `font/size/12_5`.
+
+## Components (6 Dec 2026)
+
+The "Components" page has 9 component sets. Each one has a `Theme` variant
+(Light, Dark) bound to the `light/…` or `dark/…` variables, because the
+Starter plan has no variable modes.
+
+| Component set | Other variants | Matches in `index.html` |
+|---|---|---|
+| Expression row | Kind: Curve, Inequality, Point, Slider, Error | `.row`, `.slider`, `.meta` |
+| Tab | State: Selected, Default | `.tabs button` |
+| Button | State: Default, Hover | `button.btn` |
+| Select | none | `select.btn` |
+| Checkbox | Checked: True, False | `label.chk` |
+| Axis field | none | `.axes input` |
+| Keypad key | Kind: Number, Operator, Equals | `.keys button` |
+| Zoom button | none | `.zoom button` |
+| Hover label | none | the coordinates pill drawn on the canvas |
+
+The expression row is 340 px wide, like the aside. Its expression wraps onto
+more lines instead of scrolling sideways, which fixes the hidden-text finding
+below. The Error kind shows the message in the error colour and an
+"Add slider k" link, as the app does.
+
+Things learned while building them:
+
+- **No text properties on the expression row.** A text property draws every
+  variant with one shared default, so the Inequality, Point and Error rows
+  all showed `y = sin(x^2)`. The properties were removed; edit the text in an
+  instance directly.
+- **Bound colours need a real base colour.** Some text whose content was
+  changed after its colour was bound to a variable drew in the paint's base
+  colour, black, instead of the variable's. Every bound paint now uses the
+  variable's own colour as its base, so it draws correctly either way.
+- **Tabs, checkboxes and similar parts have no background**, as in the app.
+  Each component set has a light backdrop behind its Light row and a dark one
+  behind its Dark row so both can be read.
 
 ## Findings for the redesign
 
 - **Long expressions are mostly hidden.** Expression rows are single-line
   inputs that scroll sideways. In the supply-and-demand example the two
   inequality rows are about 480 and 500 px wide in a 281 px field, so the
-  restriction in braces can't be seen. The row component needs to show the
-  whole expression, for example by wrapping.
+  restriction in braces can't be seen. The Expression row component wraps
+  instead; the app should do the same in week 2.
 - **The slider doesn't capture.** The native range input comes through as a
   plain bar, so the slider is drawn fresh in Figma.
